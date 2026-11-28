@@ -94,3 +94,37 @@ build/console.bin: build/console.elf
 .PHONY: smoke-console
 smoke-console: console build/shim.bin
 	python3 tools/smoke.py --console
+
+# Build the on-device USB inference module against the PongoOS example SDK.
+PONGO_DIR ?= ../PongoOS
+PONGO_CC = $(CLANG) --target=arm64-apple-ios12.0 -mcpu=apple-a11 -ffreestanding -fno-stack-protector -fno-builtin -O3 -ffast-math \
+	    -nostdlibinc -I$(PONGO_DIR)/newlib/aarch64-none-darwin/include -I$(PONGO_DIR)/apple-include \
+	    -I$(PONGO_DIR)/example/include -Ibuild -DSEGMENTED -U__nonnull -DTARGET_OS_OSX=0 -DTARGET_OS_MACCATALYST=0 \
+	    -nostdlib -static -Wl,-kext -Wl,-Z
+.PHONY: usb-model
+usb-model: build/qwen-usb
+build/qwen-usb: src/usb_model.c src/infer.c src/infer.h build/model.h build/segments.h Makefile
+	$(PONGO_CC) src/usb_model.c src/infer.c -o $@
+
+.PHONY: chat
+chat: build/chat.bin build/chat-stage
+build/chat-start.o: src/start.S src/chat_image.h
+	mkdir -p build
+	$(CLANG) $(FLAGS) -DCHAT_FIRMWARE -c $< -o $@
+build/chat-display.o: src/display.c src/chat.h src/infer.h src/font.h
+	mkdir -p build
+	$(CLANG) $(FLAGS) -DCHAT_FIRMWARE -c $< -o $@
+build/chat-infer.o: src/infer.c src/chat.h src/infer.h build/model.h build/segments.h
+	$(CLANG) $(FLAGS) -DSEGMENTED -DCHAT_FIRMWARE -c $< -o $@
+build/chat-console.o: src/chat_console.c src/chat.h src/serial.h src/infer.h
+	mkdir -p build
+	$(CLANG) $(FLAGS) -c $< -o $@
+build/chat-mmu.o: src/chat_mmu.c
+	mkdir -p build
+	$(CLANG) $(FLAGS) -c $< -o $@
+build/chat.elf: build/chat-start.o build/chat-display.o build/chat-infer.o build/chat-console.o build/chat-mmu.o build/serial.o build/memory.o src/raw.ld
+	$(CROSS)ld -T src/raw.ld $(filter %.o,$^) -o $@
+build/chat.bin: build/chat.elf
+	$(CROSS)objcopy -O binary $< $@
+build/chat-stage: src/chat_stage.c src/chat_image.h src/infer.c src/infer.h build/model.h build/segments.h Makefile
+	$(PONGO_CC) -flto -Wl,-dead_strip src/chat_stage.c src/infer.c -o $@

@@ -90,31 +90,13 @@ with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, te
             time.sleep(.05)
         else:
             raise RuntimeError("Startup rainbow was not observed")
-        # Read the two countdown cells directly from guest framebuffer pixels.
         font = [int(v,16) for v in re.findall(r"0x[0-9a-f]+",Path("src/font.h").read_text())]
-        deadline = time.monotonic() + (60 if hvf else 600)
-        for seconds in range(10,0,-1):
-            digits = str(seconds).ljust(2)
-            expected = np.zeros((7,12),dtype=bool)
-            for cell, char in enumerate(digits):
-                for row in range(7):
-                    for col in range(5):
-                        expected[row,cell*6+col] = (font[ord(char)] >> (5*row+col)) & 1
-            while time.monotonic() < deadline:
-                pixels = snapshot()
-                if np.array_equal(pixels[60:88:4,24:72:4,0] == 0, expected):
-                    if seconds == 10:
-                        save_png(build / f"{image}-countdown.png",pixels)
-                    break
-                time.sleep(.1)
-            else:
-                raise RuntimeError(f"Missing countdown value {seconds}")
         deadline = time.monotonic() + (300 if hvf else 3600)
         while time.monotonic() < deadline:
             if args.console:
                 # The virt machine has no A11 UART. Observe the display at UART handoff.
                 pixels = snapshot()
-                label = "Type ping or status"
+                label = "Press Enter in the serial terminal"
                 expected = np.array([[bool(font[ord(c)] & (1 << (row*5+col))) if col < 5 else False
                                       for c in label for col in range(6)] for row in range(7)])
                 if np.array_equal(pixels[60:88:4,24:24+24*len(label):4,0] == 0, expected):
@@ -134,7 +116,9 @@ with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, te
         if not (pixels[24:52,:,0] == 0).any():
             raise RuntimeError("Missing prompt")
         if args.console:
-            capture = build / "console-ready.png"
+            if not np.all(pixels[88:, :, :3] == 255):
+                raise RuntimeError("Unexpected text below serial wait prompt")
+            capture = build / "console-waiting.png"
         elif display_only:
             if not np.all(pixels[52:, :, :3] == 255):
                 raise RuntimeError("Expected a white screen below the prompt")

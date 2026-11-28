@@ -27,8 +27,9 @@ static const uint8_t *weight_at(unsigned offset) {
     return model->blocks[lo].data + (offset - layout[lo].start);
 }
 
-static int validate_blocks(const WeightMap *map) {
-    if (!map || map->version != 1 || map->count != BLOCK_COUNT) return -1;
+int valid_weight_block(unsigned i, const WeightBlock *block) {
+    if (i >= BLOCK_COUNT || !block->data || ((uintptr_t)block->data & 15) ||
+        block->size != layout[i].size) return 0;
     uint32_t table[256];
     for (unsigned i = 0; i < 256; i++) {
         uint32_t crc = i;
@@ -36,15 +37,16 @@ static int validate_blocks(const WeightMap *map) {
             crc = (crc >> 1) ^ ((0u - (crc & 1)) & 0xedb88320u);
         table[i] = crc;
     }
-    for (unsigned i = 0; i < BLOCK_COUNT; i++) {
-        const WeightBlock *block = &map->blocks[i];
-        if (!block->data || ((uintptr_t)block->data & 15) ||
-            block->size != layout[i].size) return -1;
-        uint32_t crc = ~0u;
-        for (unsigned j = 0; j < block->size; j++)
-            crc = table[(crc ^ block->data[j]) & 255] ^ (crc >> 8);
-        if (~crc != layout[i].crc32) return -1;
-    }
+    uint32_t crc = ~0u;
+    for (unsigned j = 0; j < block->size; j++)
+        crc = table[(crc ^ block->data[j]) & 255] ^ (crc >> 8);
+    return ~crc == layout[i].crc32;
+}
+
+static int validate_blocks(const WeightMap *map) {
+    if (!map || map->version != 1 || map->count != BLOCK_COUNT) return -1;
+    for (unsigned i = 0; i < BLOCK_COUNT; i++)
+        if (!valid_weight_block(i,&map->blocks[i])) return -1;
     return 0;
 }
 #else
@@ -208,6 +210,17 @@ static void forward(unsigned token, int pos) {
     }
 }
 
+static unsigned next_token(void) {
+    norm(x,input,hidden,final_norm,1);
+    unsigned best = 0;
+    float largest = -1e30f;
+    for (unsigned i = 0; i < embedding.rows; i++) {
+        float score = row_dot(embedding,i,input);
+        if (score > largest) { largest = score; best = i; }
+    }
+    return best;
+}
+
 #ifdef SEGMENTED
 int infer_segments(const WeightMap *map, void (*emit)(const uint8_t *, unsigned)) {
     if (validate_blocks(map)) return -1;
@@ -222,13 +235,7 @@ int infer(const uint8_t *packed, unsigned long size, void (*emit)(const uint8_t 
         forward(prompt_ids[i],pos++);
     const unsigned *offsets = (const unsigned *)weight_at(index_offset);
     while (pos < context) {
-        norm(x,input,hidden,final_norm,1);
-        unsigned best = 0;
-        float largest = -1e30f;
-        for (unsigned i = 0; i < embedding.rows; i++) {
-            float score = row_dot(embedding,i,input);
-            if (score > largest) { largest = score; best = i; }
-        }
+        unsigned best = next_token();
         generated_ids[generated_count++] = best;
         if (best == 248044 || best == 248046) break;
         emit(weight_at(strings_offset+offsets[best]), offsets[best+1]-offsets[best]);
@@ -236,3 +243,79 @@ int infer(const uint8_t *packed, unsigned long size, void (*emit)(const uint8_t 
     }
     return 0;
 }
+
+#ifdef CHAT_FIRMWARE
+#include "chat.h"
+extern void *memset(void *, int, __SIZE_TYPE__);
+// Role markers and newlines from the pinned tokenizer and non-thinking template.
+static const unsigned user_prefix[] = {248045,846,198};
+static const unsigned assistant_prefix[] = {248046,198,248045,74455,198,248068,271,248069,271};
+static unsigned transcript[chat_context], turn_ends[chat_context], used, turns;
+_Static_assert(chat_context == (int)context, "chat and rotary context must match");
+
+int chat_init(const WeightMap *map) {
+    if (validate_blocks(map)) return -1;
+    model = map;
+    return 0;
+}
+
+void chat_reset(void) {
+    memset(state,0,sizeof(state));
+    memset(history,0,sizeof(history));
+    // Every key and value up to the current position is overwritten in forward().
+    used = turns = 0;
+}
+
+static void append_token(unsigned id) {
+    transcript[used] = id;
+    forward(id,used++);
+}
+
+static void print_piece(unsigned token, ChatOutput emit) {
+    const unsigned *offsets = (const unsigned *)weight_at(index_offset);
+    emit(weight_at(strings_offset+offsets[token]),offsets[token+1]-offsets[token]);
+}
+
+int chat_turn(const unsigned *input, unsigned count, ChatOutput user, ChatOutput reply, ChatStats *stats) {
+    unsigned framing = sizeof(user_prefix)/sizeof(unsigned) +
+                       sizeof(assistant_prefix)/sizeof(unsigned) + 2;
+    if (!count || count >= chat_context-framing) return -1;
+    for (unsigned i = 0; i < count; i++)
+        if (input[i] >= embedding.rows) return -1;
+    unsigned budget = chat_context - count - framing;
+    if (budget > chat_reply_limit) budget = chat_reply_limit;
+    unsigned drop = 0, removed = 0;
+    while (used-drop + count + framing + budget > chat_context)
+        drop = turn_ends[removed++];
+    if (removed) {
+        unsigned retained = used-drop, remaining_turns = turns-removed;
+        chat_reset();
+        for (unsigned i = 0; i < retained; i++) append_token(transcript[drop+i]);
+        for (unsigned i = 0; i < remaining_turns; i++) turn_ends[i] = turn_ends[removed+i]-drop;
+        turns = remaining_turns;
+    }
+    for (unsigned i = 0; i < sizeof(user_prefix)/sizeof(unsigned); i++) append_token(user_prefix[i]);
+    for (unsigned i = 0; i < count; i++) {
+        print_piece(input[i],user);
+        append_token(input[i]);
+    }
+    for (unsigned i = 0; i < sizeof(assistant_prefix)/sizeof(unsigned); i++) append_token(assistant_prefix[i]);
+    uint64_t start, end;
+    __asm__ volatile("isb; mrs %0, cntpct_el0" : "=r"(start) :: "memory");
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(stats->frequency));
+    stats->tokens = 0;
+    for (unsigned i = 0; i < budget; i++) {
+        unsigned token = next_token();
+        if (token == 248044 || token == 248046) break;
+        stats->tokens++;
+        print_piece(token,reply);
+        append_token(token);
+    }
+    __asm__ volatile("isb; mrs %0, cntpct_el0" : "=r"(end) :: "memory");
+    stats->ticks = end-start;
+    append_token(248046);
+    append_token(198);
+    turn_ends[turns++] = used;
+    return 0;
+}
+#endif

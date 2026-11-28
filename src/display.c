@@ -2,6 +2,10 @@
 #ifdef SERIAL_CONSOLE
 #include "serial.h"
 #endif
+#ifdef CHAT_FIRMWARE
+#include "chat.h"
+extern const WeightMap chat_weights;
+#endif
 #include "font.h"
 
 typedef struct {
@@ -96,22 +100,13 @@ int boot_rainbow(const BootArgs *args) {
     return 1;
 }
 
-static void cable_countdown(void) {
-    static const uint8_t message[] = "Connect serial cable\n";
-    clear();
-    emit(message,sizeof(message)-1);
-    unsigned digit_x = x, digit_y = y;
-    for (unsigned seconds = 10; seconds > 0; seconds--) {
-        for (unsigned row = digit_y; row < digit_y+7*scale; row++)
-            for (unsigned col = digit_x; col < digit_x+2*cell; col++)
-                fb[row*stride+col] = 0xffffffff;
-        x = digit_x;
-        y = digit_y;
-        if (seconds == 10) glyph('1');
-        glyph('0'+seconds%10);
-        wait_one_second();
-    }
-    clear();
+// Start each entry on a fresh line. Advance only when the next entry arrives
+// so a message on the last screen row stays visible while waiting for input.
+static void visual_log(const char *message) {
+    if (x != margin) glyph('\n');
+    unsigned length = 0;
+    while (message[length]) length++;
+    emit((const uint8_t *)message,length);
 }
 
 void payload(const BootArgs *args, const WeightMap *map) {
@@ -119,11 +114,15 @@ void payload(const BootArgs *args, const WeightMap *map) {
     stride = args->row_bytes/4;
     width = args->width;
     height = args->height;
-    cable_countdown();
-#ifdef SERIAL_CONSOLE
-    static const uint8_t status[] = "Serial console\nType ping or status";
-    emit(status,sizeof(status)-1);
-    serial_console();
+    clear();
+#ifdef CHAT_FIRMWARE
+    if (chat_enable_cache(args->phys_base,args->mem_size,args->base,args->height*args->row_bytes)) {
+        visual_log("Unsupported memory layout");
+        return;
+    }
+    chat_console(&chat_weights,emit,visual_log);
+#elif defined(SERIAL_CONSOLE)
+    serial_console(visual_log);
 #else
     static const uint8_t prompt[] = "Hi how are you\n\n";
     emit(prompt,sizeof(prompt)-1);

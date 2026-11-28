@@ -1,6 +1,18 @@
 .section .text.start,"ax"
 .global _start
 _start:
+#ifdef CHAT_FIRMWARE
+#include "chat_image.h"
+    b chat_entry
+    nop
+    .quad CHAT_MAGIC
+    .quad stack_top
+.global chat_weights
+chat_weights:
+    .long 1, 0
+    .space 16*CHAT_BLOCK_SLOTS
+chat_entry:
+#endif
     // x0 contains the framebuffer boot arguments. Preserve it until payload().
     mov x20, x1
     mrs x1, CurrentEL

@@ -11,4 +11,5 @@ typedef struct {
     uint32_t version, count;
     WeightBlock blocks[];
 } WeightMap;
+int valid_weight_block(unsigned index, const WeightBlock *block);
 int infer_segments(const WeightMap *map, void (*emit)(const uint8_t *, unsigned));
